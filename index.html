@@ -14,12 +14,29 @@ body{display:flex;flex-direction:column;height:100dvh}
 #map{height:30dvh;background:#2c3630}
 #tools{position:absolute;top:12px;right:12px;display:flex;gap:8px;z-index:2}
 #tools button,#tools button[aria-pressed=true]{min-height:40px;background:rgba(29,36,32,.85);border-color:#56645b;color:#f4f6f2;font-size:14px}
-body.split{display:grid;grid-template-columns:minmax(320px,38%) 1fr;grid-template-rows:1fr auto}
-body.split #view{grid-column:2;grid-row:1/3}
+body.split{display:grid;grid-template-columns:minmax(320px,38%) 1fr;grid-template-rows:1fr auto auto}
+body.split #view{grid-column:2;grid-row:1/4}
 body.split #map{grid-column:1;grid-row:1;height:auto;min-height:0}
-body.split #panel{grid-column:1;grid-row:2}
-body.big #map,body.big #panel{display:none}
+body.split #routeBar{grid-column:1;grid-row:2}
+body.split #panel{grid-column:1;grid-row:3}
+body.split #routeList{max-height:34dvh}
+body.big #map,body.big #panel,body.big #routeBar{display:none}
 body.big{display:flex}
+#routeBar{background:#263029;border-top:1px solid #3c483f;display:flex;flex-direction:column;min-height:0}
+#routeToggle{width:100%;min-height:44px;border:0;border-radius:0;background:none;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;font-size:14px}
+#routeChev{transition:transform .15s;flex:none}
+#routeBar.closed #routeList{display:none}
+#routeBar.closed #routeChev{transform:rotate(-90deg)}
+#routeList{margin:0;padding:0;list-style:none;overflow:auto;max-height:20dvh;border-top:1px solid #3c483f}
+/* Stacked on a phone the list has to borrow its room from the map, or the
+   Street View pane is squeezed down to nothing. */
+body.routeOpen:not(.split) #map{height:15dvh}
+body:not(.split) #view{min-height:24dvh}
+#routeList button{width:100%;min-height:44px;background:none;border:0;border-bottom:1px solid #3c483f;border-radius:0;color:inherit;text-align:left;font-weight:400;padding:9px 14px;display:flex;gap:10px;align-items:baseline}
+#routeList button:hover{background:#31423a}
+#routeList button.at{background:#31423a;box-shadow:inset 3px 0 0 #f5c542}
+#routeList .km{flex:none;min-width:5.5ch;color:#9fb3a6;font-size:13px;font-variant-numeric:tabular-nums}
+#locBtn{flex:none;padding:0 12px}
 .pin.p{background:#7b4dd6}
 .field{position:relative;display:flex;gap:8px;align-items:center}
 .pin{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-weight:700;background:#56645b;flex:none}
@@ -53,9 +70,13 @@ input[type=range]{flex:1;padding:0;min-height:32px;accent-color:#f5c542}
 <div id="view"><div id="pano"></div><div id="branches"></div>
   <div id="tools"><button id="splitBtn" type="button" aria-pressed="false">◧ Side by side</button><button id="fullBtn" type="button">⛶ Full screen</button></div></div>
 <div id="map" aria-label="Map: tap to set the highlighted point"></div>
+<section id="routeBar" hidden>
+  <button id="routeToggle" type="button" aria-expanded="true" aria-controls="routeList"><span id="routeTitle">Route</span><span id="routeChev" aria-hidden="true">▾</span></button>
+  <ol id="routeList"></ol>
+</section>
 <div id="panel">
   <ul id="hits" hidden></ul>
-  <div class="field" id="fA"><span class="pin">A</span><input id="qA" type="text" autocomplete="off" aria-label="Source" placeholder="From: search or tap the map"></div>
+  <div class="field" id="fA"><span class="pin">A</span><input id="qA" type="text" autocomplete="off" aria-label="Source" placeholder="From: search, tap the map or 📍"><button id="locBtn" type="button" aria-label="Use my current location" title="Use my current location">📍</button></div>
   <div class="field" id="fB"><span class="pin">B</span><input id="qB" type="text" autocomplete="off" aria-label="Destination" placeholder="To: search or tap the map"><button id="clear" type="button">Clear</button></div>
   <div id="status" role="status">Loading…</div>
   <div class="row drive">
@@ -90,6 +111,8 @@ let active = 'A';                      // field the next map tap fills
 let route = null;                      // {pts, cum, len}
 let prog = 0, best = 0, stall = 0;     // metres along the route
 let routeReq = 0;
+let routeSteps = [];                   // sidebar entries: {point, text, at}
+let curStep = -1;                      // sidebar entry we are driving through
 
 // ---- geometry (metres, degrees)
 const RAD = Math.PI / 180;
@@ -294,6 +317,7 @@ function moveCar() {
     const done = route.pts.filter((_, i) => route.cum[i] < prog);
     done.push(pointAt(prog));
     doneLine.setPath(done);
+    markStep();
   }
 }
 function setActive(k) {
@@ -309,8 +333,104 @@ function labels() {
 function dropRoute() {
   route = null; routeReq++; line.setPath([]); doneLine.setPath([]);
   if (pinMark) pinMark.setMap(null);
+  routeSteps = [];
+  renderRoute();
   labels();
 }
+
+// ---- route sidebar: the turns of the route, each one a possible new start
+const asPoint = c => {
+  if (!c) return null;
+  const v = c.latLng || c;
+  const lat = typeof v.lat === 'function' ? v.lat() : v.lat;
+  const lng = typeof v.lng === 'function' ? v.lng() : v.lng;
+  return Number.isFinite(lat) && Number.isFinite(lng) ? {lat, lng} : null;
+};
+
+// Turn the legs of a Routes answer into sidebar entries. Falls back to even
+// marks along the line when the key or API version gives us no step detail.
+function buildSteps(found, r) {
+  const out = [];
+  for (const leg of found.legs || [])
+    for (const st of leg.steps || []) {
+      const p = asPoint(st.startLocation) || asPoint((st.path || [])[0]);
+      if (!p) continue;
+      const ni = st.navigationInstruction || {};
+      const text = String(ni.instructions || ni.maneuver || '').trim() || 'Continue';
+      out.push({point: p, text});
+    }
+  if (!out.length) {
+    const gap = Math.max(500, Math.round(r.len / 12 / 500) * 500);
+    for (let s = 0; s < r.len; s += gap) out.push({point: pointAt(s), text: 'Along the route'});
+  }
+  // Distance of each entry measured on our own polyline, so the sidebar and the
+  // driving progress agree. Searching forward only keeps hairpins in order.
+  let from = 0;
+  for (const st of out) {
+    const pr = project(st.point, from, r.len);
+    st.at = pr.off < 400 ? pr.s : from;
+    from = st.at;
+  }
+  if (out[0]) out[0].at = 0;
+  return out;
+}
+
+const asKm = m => m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(1) + ' km';
+
+function renderRoute() {
+  const list = $('routeList');
+  curStep = -1;
+  if (!route || !routeSteps.length) {
+    $('routeBar').hidden = true;
+    list.replaceChildren();
+    syncLayout();
+    return;
+  }
+  $('routeBar').hidden = false;
+  syncLayout();
+  $('routeTitle').textContent = `Route · ${asKm(route.len)} · ${routeSteps.length} steps`;
+  list.replaceChildren(...routeSteps.map(st => {
+    const li = document.createElement('li'), b = document.createElement('button');
+    const km = document.createElement('span'), t = document.createElement('span');
+    b.type = 'button';
+    b.title = 'Start from here';
+    km.className = 'km';
+    km.textContent = asKm(st.at);
+    t.textContent = st.text;
+    b.append(km, t);
+    b.onclick = () => { setActive('A'); setEnd('A', st.point, st.text); };
+    li.append(b);
+    return li;
+  }));
+}
+
+// Highlight the entry we are driving through.
+function markStep() {
+  if (!routeSteps.length) return;
+  let i = 0;
+  while (i + 1 < routeSteps.length && routeSteps[i + 1].at <= prog) i++;
+  if (i === curStep) return;
+  curStep = i;
+  const bs = $('routeList').querySelectorAll('button');
+  bs.forEach((b, j) => b.classList.toggle('at', j === i));
+  if (bs[i] && !$('routeBar').classList.contains('closed')) bs[i].scrollIntoView({block: 'nearest'});
+}
+
+// The map only gives up its room while the list is actually on screen.
+function syncLayout() {
+  const bar = $('routeBar');
+  document.body.classList.toggle('routeOpen', !bar.hidden && !bar.classList.contains('closed'));
+  if (map && google.maps.event) google.maps.event.trigger(map, 'resize');
+}
+function setRouteOpen(on) {
+  $('routeBar').classList.toggle('closed', !on);
+  $('routeToggle').setAttribute('aria-expanded', on);
+  syncLayout();
+  try { localStorage.setItem('svRouteOpen', on ? '1' : '0'); } catch {}
+}
+$('routeToggle').onclick = () => setRouteOpen($('routeBar').classList.contains('closed'));
+{ let v = null; try { v = localStorage.getItem('svRouteOpen'); } catch {}
+  setRouteOpen(v !== '0'); }
 
 // ---- pin a point on the route and continue from there
 let pinArmed = false, pinMark = null;
@@ -364,6 +484,27 @@ function setEnd(k, p, name) {
   if (k === 'A') open({location: p}); else say('Now set the source, A.');
 }
 
+const STEP_FIELDS = ['path', 'distanceMeters', 'legs.steps.navigationInstruction',
+  'legs.steps.distanceMeters', 'legs.steps.startLocation'];
+const PATH_FIELDS = ['path', 'distanceMeters'];
+let routeFields = STEP_FIELDS;
+
+// Ask for the turn list too, but keep working on keys or API versions that
+// reject those fields: drop back to the bare path and remember that.
+async function computeRoute() {
+  const req = {origin: ends.A, destination: ends.B, travelMode: 'DRIVING', polylineQuality: 'HIGH_QUALITY'};
+  try {
+    const {routes} = await lib.Route.computeRoutes({...req, fields: routeFields});
+    return routes && routes[0];
+  } catch (e) {
+    if (routeFields === PATH_FIELDS) throw e;
+    console.warn('Routes API refused the step fields; asking for the path only.', e);
+    routeFields = PATH_FIELDS;
+    const {routes} = await lib.Route.computeRoutes({...req, fields: PATH_FIELDS});
+    return routes && routes[0];
+  }
+}
+
 async function findRoute() {
   stop('Finding the route…');
   dropRoute();
@@ -371,11 +512,7 @@ async function findRoute() {
   $('up').disabled = $('down').disabled = true;
   let found;
   try {
-    const {routes} = await lib.Route.computeRoutes({
-      origin: ends.A, destination: ends.B, travelMode: 'DRIVING',
-      polylineQuality: 'HIGH_QUALITY', fields: ['path', 'distanceMeters']
-    });
-    found = routes && routes[0];
+    found = await computeRoute();
   } catch (e) {
     console.error(e);
     if (req === routeReq) say('Route failed. Check that the Routes API is enabled for your key.');
@@ -390,6 +527,8 @@ async function findRoute() {
   map.fitBounds(b, 24);
   const r = makeRoute(pts);
   route = r;
+  routeSteps = buildSteps(found, r);
+  renderRoute();
   // Start at the first place on the route that has Street View.
   let data = null, s = 0;
   for (; s <= Math.min(r.len, 5000); s += s < 300 ? 30 : 100) {
@@ -463,6 +602,27 @@ async function near2(k, id) {
     setEnd(k, {lat: l.lat(), lng: l.lng()});
   } catch { say('That link has no Street View I can open.'); }
 }
+// ---- current location as the start point
+$('locBtn').onclick = () => {
+  if (!map) return;
+  if (!navigator.geolocation) return say('This browser cannot share your location. Search or tap the map instead.');
+  if (!window.isSecureContext) return say('Location needs a secure page. Open this over https://, then try again.');
+  hideHits();
+  $('locBtn').disabled = true;
+  say('Getting your location…');
+  navigator.geolocation.getCurrentPosition(pos => {
+    $('locBtn').disabled = false;
+    setActive('A');
+    setEnd('A', {lat: pos.coords.latitude, lng: pos.coords.longitude}, 'My location');
+    if (map.getZoom() < 15) map.setZoom(15);
+  }, err => {
+    $('locBtn').disabled = false;
+    say(err.code === err.PERMISSION_DENIED ? 'Location permission denied. Allow it for this site, or search instead.'
+      : err.code === err.TIMEOUT ? 'Location timed out. Try again, or search instead.'
+      : 'Could not get your location. Search or tap the map instead.');
+  }, {enableHighAccuracy: true, timeout: 15000, maximumAge: 60000});
+};
+
 $('clear').onclick = () => {
   if (!map) return;
   hideHits(); stop('Cleared. Set A and B.'); dropRoute();
