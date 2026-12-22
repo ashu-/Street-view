@@ -36,6 +36,8 @@ body:not(.split) #view{min-height:24dvh}
 #routeList button:hover{background:#31423a}
 #routeList button.at{background:#31423a;box-shadow:inset 3px 0 0 #f5c542}
 #routeList .km{flex:none;min-width:5.5ch;color:#9fb3a6;font-size:13px;font-variant-numeric:tabular-nums}
+#routeList .eta{flex:none;margin-left:auto;padding-left:10px;color:#9fb3a6;font-size:13px;font-variant-numeric:tabular-nums}
+#routeTitle{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #locBtn{flex:none;padding:0 12px}
 .pin.p{background:#7b4dd6}
 .field{position:relative;display:flex;gap:8px;align-items:center}
@@ -111,8 +113,9 @@ let active = 'A';                      // field the next map tap fills
 let route = null;                      // {pts, cum, len}
 let prog = 0, best = 0, stall = 0;     // metres along the route
 let routeReq = 0;
-let routeSteps = [];                   // sidebar entries: {point, text, at}
+let routeSteps = [];                   // sidebar entries: {point, text, at, t}
 let curStep = -1;                      // sidebar entry we are driving through
+let routeMs = 0;                       // whole route, driving, in milliseconds
 
 // ---- geometry (metres, degrees)
 const RAD = Math.PI / 180;
@@ -245,7 +248,7 @@ async function play(first) {
     if (link && link.arrived) return stop(dir === 'up' ? 'Arrived at B.' : 'Back at A.');
     if (!link) return stop(route ? 'No Street View for the next 5 km of this route.' : 'End of the road. No Street View further this way.');
     travel = link.heading;
-    say(route ? `To ${dir === 'up' ? 'B' : 'A'} · ${(prog / 1000).toFixed(1)} of ${(route.len / 1000).toFixed(1)} km` : `Moving ${dir} · ${steps} steps`);
+    say(route ? `To ${dir === 'up' ? 'B' : 'A'} · ${(prog / 1000).toFixed(1)} of ${(route.len / 1000).toFixed(1)} km${etaText()}` : `Moving ${dir} · ${steps} steps`);
     await face(travel, id);
     if (id !== run) return;
     prev = pano.getPano();
@@ -334,6 +337,7 @@ function dropRoute() {
   route = null; routeReq++; line.setPath([]); doneLine.setPath([]);
   if (pinMark) pinMark.setMap(null);
   routeSteps = [];
+  routeMs = 0;
   renderRoute();
   labels();
 }
@@ -355,13 +359,15 @@ function buildSteps(found, r) {
     for (const st of leg.steps || []) {
       const p = asPoint(st.startLocation) || asPoint((st.path || [])[0]);
       if (!p) continue;
-      const ni = st.navigationInstruction || {};
-      const text = String(ni.instructions || ni.maneuver || '').trim() || 'Continue';
-      out.push({point: p, text});
+      // instructions is one or more lines; the first is the turn itself.
+      const full = String(st.instructions || '').trim();
+      const text = full.split('\n')[0].trim() || asManeuver(st.maneuver) || 'Continue';
+      out.push({point: p, text, full: full || text, dur: stepMs(st)});
     }
   if (!out.length) {
     const gap = Math.max(500, Math.round(r.len / 12 / 500) * 500);
-    for (let s = 0; s < r.len; s += gap) out.push({point: pointAt(s), text: 'Along the route'});
+    for (let s = 0; s < r.len; s += gap)
+      out.push({point: pointAt(s), text: 'Along the route', full: 'Along the route', dur: 0});
   }
   // Distance of each entry measured on our own polyline, so the sidebar and the
   // driving progress agree. Searching forward only keeps hairpins in order.
@@ -372,10 +378,50 @@ function buildSteps(found, r) {
     from = st.at;
   }
   if (out[0]) out[0].at = 0;
+  let t = 0;                                   // driving time from the start of the route
+  for (const st of out) { st.t = t; t += st.dur; }
   return out;
 }
 
+// ---- how long the drive takes. Routes answers in several shapes.
+const asMs = v => {
+  if (v == null) return 0;
+  if (typeof v === 'number') return v;                                    // durationMillis
+  if (typeof v === 'object') return (+v.seconds || 0) * 1000 + (+v.nanos || 0) / 1e6;
+  const m = /^([\d.]+)s$/.exec(String(v));                                // "123s"
+  return m ? +m[1] * 1000 : 0;
+};
+const stepMs = st => asMs(st.staticDurationMillis ?? st.durationMillis ?? st.staticDuration ?? st.duration);
+// 'TURN_RIGHT' -> 'Turn right', for the rare step with no written instruction.
+const asManeuver = m => m ? (m[0] + m.slice(1).toLowerCase()).replace(/_/g, ' ') : '';
+
 const asKm = m => m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(1) + ' km';
+const asMin = ms => {
+  const m = Math.round(ms / 60000);
+  if (m < 1) return '<1 min';
+  if (m < 60) return m + ' min';
+  return Math.floor(m / 60) + ' h ' + String(m % 60).padStart(2, '0') + ' min';
+};
+const clock = ms => new Date(Date.now() + ms).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+
+// Driving time from the start of the route to a distance along it. Uses the
+// per-turn times when we have them, otherwise spreads the total over the length.
+function timeAt(s) {
+  if (!route || !routeMs) return 0;
+  s = Math.max(0, Math.min(route.len, s));
+  const last = routeSteps[routeSteps.length - 1];
+  if (!last || !last.t) return routeMs * (route.len ? s / route.len : 0);
+  let i = 0;
+  while (i + 1 < routeSteps.length && routeSteps[i + 1].at <= s) i++;
+  const a = routeSteps[i], b = routeSteps[i + 1];
+  const span = (b ? b.at : route.len) - a.at;
+  const to = b ? b.t : routeMs;
+  return span > 0 ? a.t + (to - a.t) * Math.min(1, (s - a.at) / span) : a.t;
+}
+// Driving time still to go, in the direction we are facing.
+const leftMs = () => !route || !routeMs ? 0
+  : Math.max(0, dir === 'up' ? routeMs - timeAt(prog) : timeAt(prog));
+const etaText = () => routeMs ? ` · ${asMin(leftMs())} left · ETA ${clock(leftMs())}` : '';
 
 function renderRoute() {
   const list = $('routeList');
@@ -388,16 +434,25 @@ function renderRoute() {
   }
   $('routeBar').hidden = false;
   syncLayout();
-  $('routeTitle').textContent = `Route · ${asKm(route.len)} · ${routeSteps.length} steps`;
+  $('routeTitle').textContent = `Route · ${asKm(route.len)}`
+    + (routeMs ? ` · ${asMin(routeMs)} · ETA ${clock(routeMs)}` : ` · ${routeSteps.length} steps`);
+  $('routeToggle').title = `${routeSteps.length} steps`
+    + (routeMs ? ` · ${asMin(routeMs)} by car, arriving about ${clock(routeMs)}` : '');
   list.replaceChildren(...routeSteps.map(st => {
     const li = document.createElement('li'), b = document.createElement('button');
     const km = document.createElement('span'), t = document.createElement('span');
     b.type = 'button';
-    b.title = 'Start from here';
     km.className = 'km';
     km.textContent = asKm(st.at);
     t.textContent = st.text;
     b.append(km, t);
+    if (routeMs) {                       // what is left of the drive from this turn on
+      const to = Math.max(0, routeMs - st.t), eta = document.createElement('span');
+      eta.className = 'eta';
+      eta.textContent = asMin(to);
+      b.append(eta);
+      b.title = `${st.full}\n\nStart from here · ${asMin(to)} to B by car`;
+    } else b.title = `${st.full}\n\nStart from here`;
     b.onclick = () => { setActive('A'); setEnd('A', st.point, st.text); };
     li.append(b);
     return li;
@@ -462,7 +517,7 @@ async function pinAt(p) {
     labels(); moveCar();
     const km = `${(s / 1000).toFixed(1)} of ${(route.len / 1000).toFixed(1)} km`;
     if (wasPlaying) return play();
-    return say(`At the pin · ${km}. Press Up or Down to continue.`);
+    return say(`At the pin · ${km}${etaText()}. Press Up or Down to continue.`);
   }
   say('No Street View within 3 km of that pin on the route.');
 }
@@ -484,24 +539,32 @@ function setEnd(k, p, name) {
   if (k === 'A') open({location: p}); else say('Now set the source, A.');
 }
 
-const STEP_FIELDS = ['path', 'distanceMeters', 'legs.steps.navigationInstruction',
-  'legs.steps.distanceMeters', 'legs.steps.startLocation'];
-const PATH_FIELDS = ['path', 'distanceMeters'];
-let routeFields = STEP_FIELDS;
+// Richest answer first. The library only takes top-level field names, and keys
+// and API versions differ in what they allow, so we drop one thing at a time
+// rather than losing the whole route, and remember the first ask that worked.
+const TRIES = [
+  {traffic: true,  fields: ['path', 'distanceMeters', 'durationMillis', 'legs']},
+  {traffic: false, fields: ['path', 'distanceMeters', 'durationMillis', 'legs']},
+  {traffic: false, fields: ['path', 'distanceMeters', 'durationMillis']},
+  {traffic: false, fields: ['path', 'distanceMeters']},
+];
+let tryIdx = 0;
 
-// Ask for the turn list too, but keep working on keys or API versions that
-// reject those fields: drop back to the bare path and remember that.
 async function computeRoute() {
-  const req = {origin: ends.A, destination: ends.B, travelMode: 'DRIVING', polylineQuality: 'HIGH_QUALITY'};
-  try {
-    const {routes} = await lib.Route.computeRoutes({...req, fields: routeFields});
-    return routes && routes[0];
-  } catch (e) {
-    if (routeFields === PATH_FIELDS) throw e;
-    console.warn('Routes API refused the step fields; asking for the path only.', e);
-    routeFields = PATH_FIELDS;
-    const {routes} = await lib.Route.computeRoutes({...req, fields: PATH_FIELDS});
-    return routes && routes[0];
+  for (; tryIdx < TRIES.length; tryIdx++) {
+    const t = TRIES[tryIdx];
+    const req = {
+      origin: ends.A, destination: ends.B, travelMode: 'DRIVING',
+      polylineQuality: 'HIGH_QUALITY', fields: t.fields
+    };
+    if (t.traffic) req.routingPreference = 'TRAFFIC_AWARE';   // ETA that knows about jams
+    try {
+      const {routes} = await lib.Route.computeRoutes(req);
+      return routes && routes[0];
+    } catch (e) {
+      if (tryIdx === TRIES.length - 1) throw e;
+      console.warn('Routes API refused this request; asking for less.', t.fields, e);
+    }
   }
 }
 
@@ -528,6 +591,12 @@ async function findRoute() {
   const r = makeRoute(pts);
   route = r;
   routeSteps = buildSteps(found, r);
+  // Prefer the whole-route time; fall back to adding up the turns.
+  const stepSum = routeSteps.reduce((n, st) => n + st.dur, 0);
+  routeMs = asMs(found.durationMillis ?? found.duration) || stepSum;
+  // Per-turn times ignore traffic while the route total does not. Stretch the
+  // turns onto the total, or the last rows would read as no time left at all.
+  if (stepSum > 0 && routeMs) for (const st of routeSteps) st.t *= routeMs / stepSum;
   renderRoute();
   // Start at the first place on the route that has Street View.
   let data = null, s = 0;
@@ -541,7 +610,9 @@ async function findRoute() {
   await open({pano: data.location.pano, heading: bearing(pointAt(s), pointAt(s + 25))});
   if (req !== routeReq) return;
   labels();
-  if (!$('up').disabled) say(`Route ready · ${(r.len / 1000).toFixed(1)} km. Press Up.`);
+  if (!$('up').disabled)
+    say(`Route ready · ${asKm(r.len)}`
+      + (routeMs ? ` · ${asMin(routeMs)} by car · ETA ${clock(routeMs)}` : '') + '. Press Up.');
 }
 
 let hitReq = 0, timer, token = null;
